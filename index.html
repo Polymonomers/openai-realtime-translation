@@ -1510,7 +1510,10 @@
       const CONFIG = {
         TRANSCRIBE_MODEL: "gpt-live-transcribe",
         TRANSLATE_RT_MODEL: "gpt-realtime-translate",
-        REPORT_MODEL: "gpt-6.3-astra",
+        REPORT_MODEL: "gpt-6.1-terra",
+        // 議事録生成の推論の深さ（none / low / medium / high / xhigh / max）
+        // 浅いほど速い。抜けや誤りが目立つ場合は "medium" に上げる
+        REPORT_REASONING_EFFORT: "low",
         AI_CLEAN_MODEL: "gpt-6-luna",
         IMAGE_MODEL: "gpt-image-2.6-sunburst",
         // gpt-image-2 のサイズ制約：
@@ -1562,6 +1565,19 @@
           ・文字化けや意味不明な文字を入れず、読みやすいレイアウトにする。
 
           内容：`,
+        // 画像生成に渡す議事録の上限文字数。超える場合は画像用に要点を絞ってから渡す
+        // （画像APIはプロンプトが長すぎるとエラーになるため。議事録自体は変更しない）
+        INFOGRAPHIC_MAX_CHARS: 4000,
+        // 長い議事録を画像用に絞り込むプロンプト（この後ろに議事録本文が続く）
+        INFOGRAPHIC_CONDENSE_PROMPT: `
+          以下の議事録から、1枚のインフォグラフィックに載せる要点を日本語で抜き出してください。
+          ・全体で1500文字以内。
+          ・会議の目的、主要な論点（3～6個）、決定事項、今後の対応（担当・期限）を優先する。
+          ・重要な数値、日付、固有名詞は正確に残す。
+          ・議事録にない情報や推測を加えない。該当する内容がない項目は書かない。
+          ・短い見出しと箇条書きで書き、前置きやMarkdown記法は使わない。
+
+          議事録：`,
         // インフォグラフィックのタイトル指示（タイトル入力時のみ、基本プロンプトの前に付く）
         // {TITLE} は入力されたタイトルに置き換わる。
         INFOGRAPHIC_TITLE_PROMPT: `
@@ -3393,13 +3409,14 @@
 
       /**
        * OpenAI Responses API呼び出し（テキストのみ返す）
-       * @param {{ model: string, input: string, temperature?: number, errorLabel: string }} params
+       * @param {{ model: string, input: string, temperature?: number, reasoningEffort?: string, errorLabel: string }} params
        * @returns {Promise<string>}
        */
       async function callOpenAIResponses({
         model,
         input,
         temperature,
+        reasoningEffort,
         errorLabel,
       }) {
         const body = {
@@ -3409,6 +3426,7 @@
 
         // 0は有効な値なので、`if (temperature)`ではなく型で判定する
         if (typeof temperature === "number") body.temperature = temperature;
+        if (reasoningEffort) body.reasoning = { effort: reasoningEffort };
 
         const res = await fetch("https://api.openai.com/v1/responses", {
           method: "POST",
@@ -3643,8 +3661,9 @@
        */
       async function generateTextWithOpenAI(prompt) {
         return callOpenAIResponses({
-          model: CONFIG.REPORT_MODEL || "gpt-4.1-mini",
+          model: CONFIG.REPORT_MODEL,
           input: prompt,
+          reasoningEffort: CONFIG.REPORT_REASONING_EFFORT,
           errorLabel: "OpenAI API error",
         });
       }
@@ -3763,6 +3782,26 @@
       }
 
       /**
+       * 議事録が長い場合だけ、画像用に要点を絞ったテキストを返す
+       * （画面の議事録は変更しない）
+       * @param {string} report
+       * @returns {Promise<string>}
+       */
+      async function condenseReportForImage(report) {
+        const max = CONFIG.INFOGRAPHIC_MAX_CHARS;
+        if (report.length <= max) return report;
+
+        const condensed = (
+          await generateTextWithOpenAI(
+            [CONFIG.INFOGRAPHIC_CONDENSE_PROMPT, report].join("\n"),
+          )
+        ).trim();
+        if (!condensed) throw new Error("画像用の要点を作成できませんでした。");
+        // 指示より長く返ってきた場合の保険
+        return condensed.slice(0, max);
+      }
+
+      /**
        * 発言内容からインフォグラフィック画像を生成する
        */
       async function generateInfographic() {
@@ -3796,7 +3835,7 @@
           }
 
           const b64 = await generateImageWithOpenAI(
-            buildInfographicPrompt(report),
+            buildInfographicPrompt(await condenseReportForImage(report)),
           );
           showInfographic(`data:image/png;base64,${b64}`);
 
