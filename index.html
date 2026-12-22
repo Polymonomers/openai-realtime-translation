@@ -1462,9 +1462,9 @@
       const CONFIG = {
         TRANSCRIBE_MODEL: "gpt-live-transcribe",
         TRANSLATE_RT_MODEL: "gpt-realtime-translate",
-        REPORT_MODEL: "gpt-5.4-mini",
-        AI_CLEAN_MODEL: "gpt-4.1-mini",
-        IMAGE_MODEL: "gpt-image-2.5-sunburst",
+        REPORT_MODEL: "gpt-6.3-astra",
+        AI_CLEAN_MODEL: "gpt-6-luna",
+        IMAGE_MODEL: "gpt-image-2.6-sunburst",
         // gpt-image-2 のサイズ制約：
         //   ・縦横それぞれ16の倍数
         //   ・長辺 3840px 以下
@@ -2182,17 +2182,19 @@
        */
       function applyDictEntryToDisplayed(entry) {
         let changed = false;
-        [el.transcriptContainer, el.translationContainer, el.aiContainer].forEach(
-          (container) => {
-            container.querySelectorAll("p").forEach((p) => {
-              if (isCommentParagraph(p) || p.isContentEditable) return;
-              const next = applyDictEntry(p.textContent, entry);
-              if (next === p.textContent) return;
-              p.textContent = next;
-              changed = true;
-            });
-          },
-        );
+        [
+          el.transcriptContainer,
+          el.translationContainer,
+          el.aiContainer,
+        ].forEach((container) => {
+          container.querySelectorAll("p").forEach((p) => {
+            if (isCommentParagraph(p) || p.isContentEditable) return;
+            const next = applyDictEntry(p.textContent, entry);
+            if (next === p.textContent) return;
+            p.textContent = next;
+            changed = true;
+          });
+        });
         if (changed) requestPersistHistorySnapshot({ debounceMs: 0 });
       }
 
@@ -2785,9 +2787,7 @@
 
         if (state.rtConnectFailCount >= 3) {
           haltSession();
-          alert(
-            "音声認識サーバーに接続できないため停止しました。\n" + detail,
-          );
+          alert("音声認識サーバーに接続できないため停止しました。\n" + detail);
           return;
         }
 
@@ -3682,12 +3682,24 @@
       ========================= */
       /**
        * インフォグラフィック生成用プロンプト
-       * @param {string} transcript
+       * - タイトルが入力されていれば、画像の見出しとして指定する
+       *   （未入力時に画面へ自動表示される日時は含めない）
+       * @param {string} report
        * @returns {string}
        */
       function buildInfographicPrompt(report) {
+        const title = (
+          state.titleBarEntryId ? state.titleBarEntryTitle : state.draftTitle
+        ).trim();
+
         // 基本プロンプトの文面は CONFIG.INFOGRAPHIC_PROMPT で管理
-        return [CONFIG.INFOGRAPHIC_PROMPT, report].join("\n");
+        const parts = [CONFIG.INFOGRAPHIC_PROMPT, report];
+        if (title) {
+          parts.unshift(
+            `画像のタイトル：${title}\n（上部のタイトルには、この文言をそのまま使うこと）`,
+          );
+        }
+        return parts.join("\n");
       }
 
       /**
@@ -4073,7 +4085,9 @@
             const id = button.dataset.historyId;
             if (!id) return;
             if (state.sessionRunning) {
-              alert("録音中は履歴を復元できません。停止してから操作してください。");
+              alert(
+                "録音中は履歴を復元できません。停止してから操作してください。",
+              );
               return;
             }
             await restoreHistoryById(id);
@@ -4976,17 +4990,6 @@
 
       el.infographicDownloadLink.addEventListener("click", () => {
         el.infographicDownloadLink.download = `${buildFilenameBase("image")}.png`;
-      });
-
-      /**
-       * 録音中にページを閉じる/再読み込みしようとしたら確認を出す
-       * （録音データはメモリ上にあり、閉じると失われるため）
-       */
-      window.addEventListener("beforeunload", (e) => {
-        // 録音中、または「履歴に保存されず未ダウンロードの録音」があるときに確認する
-        if (!state.sessionRunning && !state.audioUnsaved) return;
-        e.preventDefault();
-        e.returnValue = "";
       });
 
       /**
