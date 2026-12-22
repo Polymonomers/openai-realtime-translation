@@ -1567,13 +1567,14 @@
           ・文字化けや意味不明な文字を入れず、読みやすいレイアウトにする。
 
           内容：`,
-        // 画像生成に渡す議事録の上限文字数。超える場合は画像用に要点を絞ってから渡す
+        // 画像生成に渡す議事録の文字数。超える場合は、この文字数を目安に要点を絞ってから渡す
         // （画像APIの上限は指示文を含めて32,000文字。議事録自体は変更しない）
-        INFOGRAPHIC_MAX_CHARS: 30000,
+        INFOGRAPHIC_MAX_CHARS: 20000,
         // 長い議事録を画像用に絞り込むプロンプト（この後ろに議事録本文が続く）
+        // {MAX} は目安の文字数に置き換わる。
         INFOGRAPHIC_CONDENSE_PROMPT: `
           以下の議事録から、1枚のインフォグラフィックに載せる要点を日本語で抜き出してください。
-          ・全体で5000文字以内。
+          ・全体で{MAX}文字以内。この範囲で、できるだけ詳しい内容を残す。
           ・会議の目的、主要な論点、決定事項、今後の対応（担当・期限）を優先する。
           ・重要な数値、日付、固有名詞は正確に残す。
           ・議事録にない情報や推測を加えない。該当する内容がない項目は書かない。
@@ -3465,10 +3466,6 @@
         }
 
         const data = await res.json();
-        // 混雑時などは "fast" を指定しても標準速度（default）で処理されることがある
-        if (serviceTier) {
-          console.log("[OpenAI]", model, "service_tier:", data?.service_tier);
-        }
         const text = extractOpenAIResponseText(data);
         if (!text) throw new Error(`${errorLabel}: ${describeEmptyResponse(data)}`);
         return text;
@@ -3814,36 +3811,42 @@
        * 議事録から、画像用に要点を絞ったテキストを作る
        * （画面の議事録は変更しない）
        * @param {string} report
+       * @param {number} maxChars 目安の文字数
        * @returns {Promise<string>}
        */
-      async function condenseReportForImage(report) {
+      async function condenseReportForImage(report, maxChars) {
         const condensed = (
           await generateTextWithOpenAI(
-            [CONFIG.INFOGRAPHIC_CONDENSE_PROMPT, report].join("\n"),
+            [
+              CONFIG.INFOGRAPHIC_CONDENSE_PROMPT.replace("{MAX}", maxChars),
+              report,
+            ].join("\n"),
           )
         ).trim();
-        // 指示より長く返ってきた場合の保険
-        return condensed.slice(0, CONFIG.INFOGRAPHIC_MAX_CHARS);
+        // 目安を多少超えても末尾を切らず、画像APIの上限（32,000文字）に近い場合だけ切る
+        return condensed.slice(0, 30000);
       }
 
       /**
        * 議事録から画像を生成する
        * - 上限以内なら全文を渡し、長すぎる場合だけ要点に絞る
-       * - 上限以内でもAPIに「長すぎる」と断られたら、要点に絞って1回だけやり直す
+       * - 上限以内でもAPIに「長すぎる」と断られたら、半分の長さに絞って1回だけやり直す
        * @param {string} report
        * @returns {Promise<string>} base64文字列
        */
       async function generateInfographicImage(report) {
-        if (report.length <= CONFIG.INFOGRAPHIC_MAX_CHARS) {
+        let maxChars = CONFIG.INFOGRAPHIC_MAX_CHARS;
+        if (report.length <= maxChars) {
           try {
             return await generateImageWithOpenAI(buildInfographicPrompt(report));
           } catch (err) {
             if (!/input_too_large|too long/i.test(err?.message || "")) throw err;
             console.warn("[Infographic] 長すぎるため要点に絞って再試行します");
+            maxChars = Math.floor(report.length / 2);
           }
         }
         return generateImageWithOpenAI(
-          buildInfographicPrompt(await condenseReportForImage(report)),
+          buildInfographicPrompt(await condenseReportForImage(report, maxChars)),
         );
       }
 
