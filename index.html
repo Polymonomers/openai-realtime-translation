@@ -1510,10 +1510,12 @@
       const CONFIG = {
         TRANSCRIBE_MODEL: "gpt-live-transcribe",
         TRANSLATE_RT_MODEL: "gpt-realtime-translate",
-        REPORT_MODEL: "gpt-6.1-terra",
+        REPORT_MODEL: "gpt-6-luna",
         // 議事録生成の推論の深さ（none / low / medium / high / xhigh / max）
         // 浅いほど速い。抜けや誤りが目立つ場合は "medium" に上げる
         REPORT_REASONING_EFFORT: "low",
+        // 議事録生成の処理速度（"fast"=高速・料金2倍 / "default"=標準）
+        REPORT_SERVICE_TIER: "fast",
         AI_CLEAN_MODEL: "gpt-6-luna",
         IMAGE_MODEL: "gpt-image-2.6-sunburst",
         // gpt-image-2 のサイズ制約：
@@ -3427,7 +3429,7 @@
 
       /**
        * OpenAI Responses API呼び出し（テキストのみ返す。本文が空なら例外）
-       * @param {{ model: string, input: string, temperature?: number, reasoningEffort?: string, errorLabel: string }} params
+       * @param {{ model: string, input: string, temperature?: number, reasoningEffort?: string, serviceTier?: string, errorLabel: string }} params
        * @returns {Promise<string>}
        */
       async function callOpenAIResponses({
@@ -3435,6 +3437,7 @@
         input,
         temperature,
         reasoningEffort,
+        serviceTier,
         errorLabel,
       }) {
         const body = {
@@ -3445,6 +3448,7 @@
         // 0は有効な値なので、`if (temperature)`ではなく型で判定する
         if (typeof temperature === "number") body.temperature = temperature;
         if (reasoningEffort) body.reasoning = { effort: reasoningEffort };
+        if (serviceTier) body.service_tier = serviceTier;
 
         const res = await fetch("https://api.openai.com/v1/responses", {
           method: "POST",
@@ -3461,6 +3465,10 @@
         }
 
         const data = await res.json();
+        // 混雑時などは "fast" を指定しても標準速度（default）で処理されることがある
+        if (serviceTier) {
+          console.log("[OpenAI]", model, "service_tier:", data?.service_tier);
+        }
         const text = extractOpenAIResponseText(data);
         if (!text) throw new Error(`${errorLabel}: ${describeEmptyResponse(data)}`);
         return text;
@@ -3684,6 +3692,7 @@
           model: CONFIG.REPORT_MODEL,
           input: prompt,
           reasoningEffort: CONFIG.REPORT_REASONING_EFFORT,
+          serviceTier: CONFIG.REPORT_SERVICE_TIER,
           errorLabel: "OpenAI API error",
         });
       }
