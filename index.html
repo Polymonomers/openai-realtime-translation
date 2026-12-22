@@ -455,6 +455,46 @@
         cursor: text;
       }
 
+      /* カードのドラッグ入れ替え */
+      .chatBox__message.is-dragging {
+        opacity: 0.4;
+      }
+
+      .chatBox__message.is-drop-before {
+        box-shadow: 0 -4px 0 -1px var(--color-primary);
+      }
+
+      .chatBox__message.is-drop-after {
+        box-shadow: 0 4px 0 -1px var(--color-primary);
+      }
+
+      /* スマホ：長押しは削除メニューに使うため、標準の文字選択を止める（編集中は除く） */
+      @media (pointer: coarse) {
+        p.chatBox__message:not([contenteditable="true"]) {
+          -webkit-user-select: none;
+          user-select: none;
+          -webkit-touch-callout: none;
+        }
+      }
+
+      .cardMenu {
+        position: fixed;
+        z-index: 9000;
+        padding: 4px;
+        background: var(--color-bg);
+        border: 1px solid var(--color-border);
+        border-radius: var(--radius-md);
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+      }
+
+      .cardMenu .btn {
+        height: 44px;
+        padding: 0 18px;
+        border: none;
+        color: #c0392b;
+        font-size: 15px;
+      }
+
       /* 議事録は初期高さを控えめにし、右下コーナーで高さを伸縮できるようにする */
       .chatBox--report {
         height: 104px;
@@ -1376,6 +1416,14 @@
         </aside>
       </div>
 
+      <!-- カードの長押しメニュー（スマホ用） -->
+      <div id="cardMenu" class="cardMenu is-hidden">
+        <button id="cardMenuDeleteBtn" class="btn" type="button">
+          <i class="fa-solid fa-trash" aria-hidden="true"></i>
+          削除
+        </button>
+      </div>
+
       <!-- 辞書登録モーダル -->
       <div
         id="dictModal"
@@ -1514,6 +1562,18 @@
           ・文字化けや意味不明な文字を入れず、読みやすいレイアウトにする。
 
           内容：`,
+        // インフォグラフィックのタイトル指示（タイトル入力時のみ、基本プロンプトの前に付く）
+        // {TITLE} は入力されたタイトルに置き換わる。
+        INFOGRAPHIC_TITLE_PROMPT: `
+          管理用タイトル：{TITLE}
+          画像上部のタイトルは、この管理用タイトルをもとに、次のルールで自然な見出しに整えること。
+          ・日付や管理番号（例：261220）、「_」などの区切り記号は見出しに含めない。
+          ・会社名や団体名だけの場合は「打合せ」などを補う（例：「261220_リンカーズ」→「リンカーズ打合せ」）。
+          ・すでに具体的な題名になっている場合は、言い換えずにその文言を使う。
+          ・会社名などの固有名詞は、管理用タイトルの表記を一字一句変えずに使う。
+          ・言葉を補う場合は20文字程度までの簡潔な見出しとし、内容にない情報を加えない。
+          ・管理用タイトルそのものや、このルールの文言は画像に描かない。
+          `,
         // AI要約（増分整形）の基本プロンプト
         // {LANG} は要約の出力言語（英語名）に置き換わる。
         // この後ろに FULL_TRANSCRIPT（全文）と NEW_SEGMENT（今回の増分）が続く。
@@ -3682,7 +3742,7 @@
       ========================= */
       /**
        * インフォグラフィック生成用プロンプト
-       * - タイトルが入力されていれば、画像の見出しとして指定する
+       * - タイトルが入力されていれば、見出しの手がかりとして渡す
        *   （未入力時に画面へ自動表示される日時は含めない）
        * @param {string} report
        * @returns {string}
@@ -3696,7 +3756,7 @@
         const parts = [CONFIG.INFOGRAPHIC_PROMPT, report];
         if (title) {
           parts.unshift(
-            `画像のタイトル：${title}\n（上部のタイトルには、この文言をそのまま使うこと）`,
+            CONFIG.INFOGRAPHIC_TITLE_PROMPT.replace("{TITLE}", () => title),
           );
         }
         return parts.join("\n");
@@ -4783,9 +4843,26 @@
       }
 
       /**
+       * カード（発言・翻訳・要約・メモ）を1枚削除して履歴へ保存する
+       * @param {HTMLParagraphElement} p
+       */
+      function deleteCard(p) {
+        // ライブ表示中なら切り離す（以降の発言は新しいカードに表示される）
+        freezeLiveParagraph(p);
+        for (const map of [store.userSpeech, store.translation, store.ai]) {
+          for (const [id, card] of map) {
+            if (card === p) map.delete(id);
+          }
+        }
+        p.remove();
+        requestPersistHistorySnapshot({ debounceMs: 0 });
+      }
+
+      /**
        * 段落をクリックで編集可能にする（文字起こし・翻訳・要約 共通）
        * - クリック時点でライブ段落は確定扱いに昇格（デルタ途中でも編集可）
        * - 編集確定（blur / Enter / Escで離脱）時に履歴へ保存
+       * - 全選択または空の状態で Backspace / Delete、もしくは空のまま確定でカードごと削除
        */
       function makeParagraphEditable(p, clientX, clientY) {
         if (!p || p.isContentEditable) return;
@@ -4809,6 +4886,8 @@
           p.removeEventListener("keydown", onKeydown);
           if (revert) {
             p.textContent = original;
+          } else if (!p.textContent.trim()) {
+            deleteCard(p);
           } else if (wasPromoted || p.textContent !== original) {
             requestPersistHistorySnapshot({ debounceMs: 0 });
           }
@@ -4820,6 +4899,22 @@
             e.preventDefault();
             finish(true);
             p.blur();
+            return;
+          }
+          if (
+            (e.key === "Backspace" || e.key === "Delete") &&
+            !e.isComposing
+          ) {
+            const isEmpty = !p.textContent.trim();
+            const isAllSelected =
+              !isEmpty && window.getSelection().toString().trim() ===
+              p.innerText.trim();
+            // 押しっぱなしで文字を消しているときは、空になってもカードは残す
+            if (isAllSelected || (isEmpty && !e.repeat)) {
+              e.preventDefault();
+              p.textContent = "";
+              finish(false);
+            }
             return;
           }
           if (e.key !== "Enter") return;
@@ -4859,6 +4954,172 @@
             { passive: true },
           );
         },
+      );
+
+      /* =========================
+        Card drag & long press
+      ========================= */
+      const CARD_LONG_PRESS_MS = 500;
+      const CARD_LONG_PRESS_MOVE_PX = 10;
+      const cardMenu = document.getElementById("cardMenu");
+      let cardMenuTarget = null;
+
+      function closeCardMenu() {
+        cardMenuTarget = null;
+        cardMenu.classList.add("is-hidden");
+      }
+
+      function openCardMenu(p, x, y) {
+        cardMenuTarget = p;
+        cardMenu.classList.remove("is-hidden");
+        const maxX = window.innerWidth - cardMenu.offsetWidth - 8;
+        const top = y - cardMenu.offsetHeight - 12; // 指に隠れないよう上側に出す
+        cardMenu.style.left = `${Math.max(8, Math.min(x, maxX))}px`;
+        cardMenu.style.top = `${Math.max(8, top)}px`;
+      }
+
+      document.getElementById("cardMenuDeleteBtn").addEventListener("click", () => {
+        const p = cardMenuTarget;
+        closeCardMenu();
+        if (p?.isConnected) deleteCard(p);
+      });
+      document.addEventListener("pointerdown", (e) => {
+        if (!cardMenu.contains(e.target)) closeCardMenu();
+      });
+      window.addEventListener("scroll", closeCardMenu, {
+        capture: true,
+        passive: true,
+      });
+
+      /**
+       * カードの並べ替え（マウスのドラッグ）と長押しメニュー（タッチ）を有効にする
+       * 並べ替えは同じ欄の中だけで行う。
+       * @param {HTMLElement} container
+       */
+      function setupCardGestures(container) {
+        const cardOf = (e) => e.target.closest?.("p.chatBox__message");
+
+        // ---- 長押し ----
+        let timerId = null;
+        let startX = 0;
+        let startY = 0;
+        let longPressed = false;
+        let touching = false;
+        const cancelPress = () => {
+          clearTimeout(timerId);
+          timerId = null;
+        };
+
+        container.addEventListener("pointerdown", (e) => {
+          cancelPress();
+          longPressed = false;
+          touching = e.pointerType !== "mouse";
+          const p = cardOf(e);
+          if (!p) return;
+          // タッチは長押しメニュー、編集中は文字選択を優先し、ドラッグさせない
+          p.draggable = !touching && !p.isContentEditable;
+          if (!touching || p.isContentEditable) return;
+
+          startX = e.clientX;
+          startY = e.clientY;
+          timerId = setTimeout(() => {
+            timerId = null;
+            if (!p.isConnected) return;
+            longPressed = true;
+            openCardMenu(p, startX, startY);
+          }, CARD_LONG_PRESS_MS);
+        });
+        container.addEventListener("pointermove", (e) => {
+          if (
+            timerId &&
+            Math.hypot(e.clientX - startX, e.clientY - startY) >
+              CARD_LONG_PRESS_MOVE_PX
+          ) {
+            cancelPress();
+          }
+        });
+        for (const type of ["pointerup", "pointercancel", "pointerleave"]) {
+          container.addEventListener(type, cancelPress);
+        }
+        container.addEventListener("contextmenu", (e) => {
+          const p = cardOf(e);
+          if (touching && p && !p.isContentEditable) e.preventDefault();
+        });
+        // 長押しの指を離したときのクリックで編集モードに入らないようにする
+        container.addEventListener(
+          "click",
+          (e) => {
+            if (!longPressed) return;
+            longPressed = false;
+            e.stopPropagation();
+            e.preventDefault();
+          },
+          true,
+        );
+
+        // ---- ドラッグ ----
+        let dragged = null;
+        const clearDropMark = () => {
+          container
+            .querySelectorAll(".is-drop-before, .is-drop-after")
+            .forEach((p) =>
+              p.classList.remove("is-drop-before", "is-drop-after"),
+            );
+        };
+        // 挿入位置（このカードの前に入れる。null なら末尾）
+        const findDropRef = (y) =>
+          Array.from(container.querySelectorAll("p.chatBox__message")).find(
+            (p) => {
+              const r = p.getBoundingClientRect();
+              return p !== dragged && y < r.top + r.height / 2;
+            },
+          ) || null;
+
+        container.addEventListener("dragstart", (e) => {
+          const p = cardOf(e);
+          if (!p || p.isContentEditable) return;
+          freezeLiveParagraph(p);
+          dragged = p;
+          state.editingContainer = container; // ドラッグ中の自動スクロールを止める
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("text/plain", p.textContent);
+          p.classList.add("is-dragging");
+        });
+        container.addEventListener("dragover", (e) => {
+          if (!dragged) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "move";
+          clearDropMark();
+          const ref = findDropRef(e.clientY);
+          if (ref) {
+            ref.classList.add("is-drop-before");
+          } else {
+            const cards = container.querySelectorAll("p.chatBox__message");
+            cards[cards.length - 1]?.classList.add("is-drop-after");
+          }
+        });
+        container.addEventListener("dragleave", (e) => {
+          if (!container.contains(e.relatedTarget)) clearDropMark();
+        });
+        container.addEventListener("drop", (e) => {
+          if (!dragged) return;
+          e.preventDefault();
+          if (dragged.parentElement !== container) return;
+          container.insertBefore(dragged, findDropRef(e.clientY));
+          requestPersistHistorySnapshot({ debounceMs: 0 });
+        });
+        container.addEventListener("dragend", () => {
+          clearDropMark();
+          dragged?.classList.remove("is-dragging");
+          dragged = null;
+          if (state.editingContainer === container) {
+            state.editingContainer = null;
+          }
+        });
+      }
+
+      [el.transcriptContainer, el.translationContainer, el.aiContainer].forEach(
+        setupCardGestures,
       );
 
       /**
