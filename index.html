@@ -1566,13 +1566,13 @@
 
           内容：`,
         // 画像生成に渡す議事録の上限文字数。超える場合は画像用に要点を絞ってから渡す
-        // （画像APIはプロンプトが長すぎるとエラーになるため。議事録自体は変更しない）
-        INFOGRAPHIC_MAX_CHARS: 4000,
+        // （画像APIの上限は指示文を含めて32,000文字。議事録自体は変更しない）
+        INFOGRAPHIC_MAX_CHARS: 30000,
         // 長い議事録を画像用に絞り込むプロンプト（この後ろに議事録本文が続く）
         INFOGRAPHIC_CONDENSE_PROMPT: `
           以下の議事録から、1枚のインフォグラフィックに載せる要点を日本語で抜き出してください。
-          ・全体で1500文字以内。
-          ・会議の目的、主要な論点（3～6個）、決定事項、今後の対応（担当・期限）を優先する。
+          ・全体で5000文字以内。
+          ・会議の目的、主要な論点、決定事項、今後の対応（担当・期限）を優先する。
           ・重要な数値、日付、固有名詞は正確に残す。
           ・議事録にない情報や推測を加えない。該当する内容がない項目は書かない。
           ・短い見出しと箇条書きで書き、前置きやMarkdown記法は使わない。
@@ -3386,29 +3386,47 @@
       ========================= */
       /**
        * OpenAI Responsesのレスポンスから「テキスト部分」だけ抽出します。
-       * - `output_text` があればそれを優先
-       * - なければ `output[0].content` を連結（fallback含む）
+       * - output には推論（reasoning）など本文以外の項目も入り、本文が先頭とは限らないため、
+       *   すべての項目から message の output_text を集める
+       * - 途中経過（commentary）と最終回答（final_answer）が分かれている場合は最終回答だけを使う
        * @param {any} data
        * @returns {string}
        */
       function extractOpenAIResponseText(data) {
-        if (typeof data?.output_text === "string" && data.output_text.trim()) {
-          return data.output_text.trim();
-        }
+        const messages = (data?.output || []).filter(
+          (item) => item?.type === "message",
+        );
+        const finals = messages.filter((m) => m.phase === "final_answer");
 
-        const maybe =
-          data?.output?.[0]?.content
-            ?.map((c) => c?.text)
-            .filter(Boolean)
-            .join("") ||
-          data?.output?.[0]?.content?.[0]?.text ||
-          "";
-
-        return String(maybe || "").trim();
+        return (finals.length ? finals : messages)
+          .flatMap((m) => m.content || [])
+          .filter((c) => c?.type === "output_text")
+          .map((c) => c.text || "")
+          .join("")
+          .trim();
       }
 
       /**
-       * OpenAI Responses API呼び出し（テキストのみ返す）
+       * 本文が空だったときに、応答の内容から理由を説明する文を作る
+       * @param {any} data
+       * @returns {string}
+       */
+      function describeEmptyResponse(data) {
+        const refusal = (data?.output || [])
+          .flatMap((item) => item?.content || [])
+          .find((c) => c?.type === "refusal")?.refusal;
+        if (refusal) return `AIが回答を拒否しました（${refusal}）`;
+
+        const detail =
+          data?.error?.message || data?.incomplete_details?.reason || "";
+        const types = (data?.output || []).map((item) => item?.type).join(",");
+        return `生成結果が空でした（status: ${data?.status || "不明"}${
+          detail ? `, ${detail}` : ""
+        }, output: ${types || "なし"}）`;
+      }
+
+      /**
+       * OpenAI Responses API呼び出し（テキストのみ返す。本文が空なら例外）
        * @param {{ model: string, input: string, temperature?: number, reasoningEffort?: string, errorLabel: string }} params
        * @returns {Promise<string>}
        */
@@ -3443,7 +3461,9 @@
         }
 
         const data = await res.json();
-        return extractOpenAIResponseText(data);
+        const text = extractOpenAIResponseText(data);
+        if (!text) throw new Error(`${errorLabel}: ${describeEmptyResponse(data)}`);
+        return text;
       }
 
       /* =========================
@@ -3782,23 +3802,40 @@
       }
 
       /**
-       * 議事録が長い場合だけ、画像用に要点を絞ったテキストを返す
+       * 議事録から、画像用に要点を絞ったテキストを作る
        * （画面の議事録は変更しない）
        * @param {string} report
        * @returns {Promise<string>}
        */
       async function condenseReportForImage(report) {
-        const max = CONFIG.INFOGRAPHIC_MAX_CHARS;
-        if (report.length <= max) return report;
-
         const condensed = (
           await generateTextWithOpenAI(
             [CONFIG.INFOGRAPHIC_CONDENSE_PROMPT, report].join("\n"),
           )
         ).trim();
-        if (!condensed) throw new Error("画像用の要点を作成できませんでした。");
         // 指示より長く返ってきた場合の保険
-        return condensed.slice(0, max);
+        return condensed.slice(0, CONFIG.INFOGRAPHIC_MAX_CHARS);
+      }
+
+      /**
+       * 議事録から画像を生成する
+       * - 上限以内なら全文を渡し、長すぎる場合だけ要点に絞る
+       * - 上限以内でもAPIに「長すぎる」と断られたら、要点に絞って1回だけやり直す
+       * @param {string} report
+       * @returns {Promise<string>} base64文字列
+       */
+      async function generateInfographicImage(report) {
+        if (report.length <= CONFIG.INFOGRAPHIC_MAX_CHARS) {
+          try {
+            return await generateImageWithOpenAI(buildInfographicPrompt(report));
+          } catch (err) {
+            if (!/input_too_large|too long/i.test(err?.message || "")) throw err;
+            console.warn("[Infographic] 長すぎるため要点に絞って再試行します");
+          }
+        }
+        return generateImageWithOpenAI(
+          buildInfographicPrompt(await condenseReportForImage(report)),
+        );
       }
 
       /**
@@ -3834,9 +3871,7 @@
             return;
           }
 
-          const b64 = await generateImageWithOpenAI(
-            buildInfographicPrompt(await condenseReportForImage(report)),
-          );
+          const b64 = await generateInfographicImage(report);
           showInfographic(`data:image/png;base64,${b64}`);
 
           requestPersistHistorySnapshot({ debounceMs: 0 });
